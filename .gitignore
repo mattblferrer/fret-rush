@@ -1,0 +1,18 @@
+# Quartus output
+db/
+incremental_db/
+*.rpt
+*.summary
+*.sof
+*.pof
+*.done
+*.pin
+*.qws
+*.smsg
+*.jdi
+
+# ModelSim output
+work/
+transcript
+*.wlf
+frame_*.ppm
