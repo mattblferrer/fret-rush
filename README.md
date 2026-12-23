@@ -10,7 +10,7 @@ A four-lane, Guitar Hero-style rhythm game built entirely in hardware. It is wri
 - **Sound:** a nine-voice synthesizer plays bass, drums and a lead part that follows the notes, through the board's WM8731 audio codec.
 - **Size:** 4,547 of 18,752 logic elements (24%) and no on-chip memory.
 
-The [paper](docs/paper.pdf) explains how each part works.
+The [paper](paper/main.pdf) explains how each part works.
 
 ## How to play
 
@@ -52,6 +52,7 @@ vsim -c tb_project_vga -do "run -all; quit"
 | `tb_project_vga.v` | The simulated VGA monitor |
 | `project.qpf`, `project.qsf` | Quartus project, device and pin settings |
 | `pins.tcl` | The DE1 pin assignments on their own |
+| `paper/` | The paper, its LaTeX source and figures, and the scripts behind its numbers and gameplay frames |
 
 ## Credits
 

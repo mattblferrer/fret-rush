@@ -16,3 +16,15 @@ work/
 transcript
 *.wlf
 frame_*.ppm
+pf_*.ppm
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz

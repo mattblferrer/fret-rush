@@ -1,0 +1,413 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{cite}
+\usepackage[caption=false,font=footnotesize]{subfig}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,automata}
+
+\newcommand{\sig}[1]{\texttt{#1}}
+
+\begin{document}
+
+\title{FRET RUSH: A Four-Lane Rhythm Game in Hardware on a Cyclone II FPGA}
+
+\author{\IEEEauthorblockN{Vincent Dylan Evangelista}
+\IEEEauthorblockA{ENGG 181.31-ZZZ, ASIC Design\\
+\textit{Department of Electronics, Computer, }\\
+\textit{and Communications Engineering}\\
+\textit{Ateneo de Manila University}}
+\and
+\IEEEauthorblockN{Matt Brycen Ferrer}
+\IEEEauthorblockA{ENGG 181.31-ZZZ, ASIC Design\\
+\textit{Department of Electronics, Computer, }\\
+\textit{and Communications Engineering}\\
+\textit{Ateneo de Manila University}}
+}
+
+\maketitle
+
+\begin{abstract}
+FRET RUSH is a four-lane rhythm game built entirely in digital hardware on the Altera DE1 board. Notes scroll down a highway on a 640$\times$480 VGA display, and the player presses the matching push button as each note crosses a target line. The design is written in Verilog and runs without a processor or a frame buffer. A three-stage pixel pipeline computes the color of every pixel while the display is being scanned. A frame-synchronous state machine handles the menu, play, pause and results screens, judges each press against the nearest note in a $\pm$5-frame window and keeps the score, streak, multiplier and a ``rock meter.'' A nine-voice direct digital synthesis engine plays a bass line, drums and a lead part that follows the note chart through the board's WM8731 audio codec, which the design configures over I$^2$C at power-up. The whole game uses 4,537 of the 18,752 logic elements (24\%) and none of the on-chip memory. Its two clock domains close timing at 78.5\,MHz and 60.6\,MHz, well above the 50\,MHz and 24\,MHz clocks they run on. A simulation testbench that behaves like a VGA monitor was used to check the video timing and to capture the screenshots in this paper.
+\end{abstract}
+
+\begin{IEEEkeywords}
+FPGA, Verilog, VGA, rhythm game, direct digital synthesis, WM8731, I$^2$C, digital design
+\end{IEEEkeywords}
+
+\section{Introduction}
+Rhythm games ask the player to press buttons in time with music while notes scroll toward a target. They make a good digital design project because they need almost every part of a typical system at once: real-time video, audio, user input, timing-critical game logic and a few clock domains that have to talk to each other.
+
+FRET RUSH implements such a game on the Altera DE1 education board, which carries a Cyclone II EP2C20F484C7 FPGA~\cite{de1manual,cyclone2}. No soft processor runs on the FPGA, and the screen is drawn without a frame buffer. This paper describes what the game does, how it is split into modules, how each module works, which board components it uses and how it was built and checked.
+
+\section{Project Description}
+
+\subsection{Gameplay}
+The screen shows a highway with four colored lanes (green, red, yellow and blue from left to right) and a target fret for each lane near the bottom. Notes, drawn as colored gems, scroll down the highway. A note should be hit by pressing that lane's push button when the gem crosses its fret. A press within $\pm$2 frames of the note scores PERFECT (100 points), and a press within $\pm$5 frames scores GOOD (50 points). A note that passes without being hit is a miss, and so is a press when no note is in range.
+
+Consecutive hits build a streak, and every ten hits in a row raise the score multiplier by one, up to $\times$4. A miss resets the streak and the multiplier. The rock meter on the right of the screen rises with each hit and falls with each miss, and the song fails if it empties. The lead melody also mutes after a miss and returns on the next hit, so the player can hear their mistakes as well as see them. Table~\ref{tab:controls} lists the controls.
+
+\begin{table}[!t]
+\caption{Player Controls}
+\label{tab:controls}
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+Input & Function \\
+\midrule
+\sig{KEY3}, \sig{KEY2}, \sig{KEY1}, \sig{KEY0} & Lanes 0--3 (left to right) \\
+Any \sig{KEY} & Start from the menu, leave the results \\
+\sig{SW0} & Reset to the menu \\
+\sig{SW2:SW1} & Scroll speed, 3--6 px per frame \\
+\sig{SW3} & No-fail mode \\
+\sig{SW4} & Pause while up \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Displays and Sound}
+The VGA screen carries most of the information: the highway and notes, the score, streak and multiplier on the left, the rock meter on the right, a PERFECT/GOOD/MISS label after each judgment and the title, pause and results screens. The board's own displays repeat the key values so the game can be followed without a monitor. The red LEDs show the rock meter as a bar graph, \sig{HEX3} shows the multiplier and \sig{HEX2}--\sig{HEX0} show the streak. The green LEDs show the lanes being pressed (\sig{LEDG3}--\sig{LEDG0}), the play and pause states (\sig{LEDG4}, \sig{LEDG5}), codec setup finishing (\sig{LEDG6}) and whether the lead track is on (\sig{LEDG7}).
+
+The music is a four-chord loop (C, G, Am, F) with a triangle-wave bass, kick, snare and hi-hat. Each note in the chart also plays a lead note taken from the current chord, so the lead line matches what the player is pressing.
+
+\subsection{The Song Chart}
+The song is 32 bars of eight eighth-note steps, 256 steps in total. Each bar uses one of 14 hand-written patterns, chosen by a table that gives the song a lead-in, verse, chorus, bridge, final chorus and ending chord. A pattern is a 32-bit constant with one hexadecimal digit per step. Each digit is a four-bit lane mask, so \texttt{1}, \texttt{2}, \texttt{4} and \texttt{8} are single notes in lanes 0--3, \texttt{0} is a rest and sums such as \texttt{3} or \texttt{C} are two-note chords. For example, \texttt{0x1020\_4080} climbs from the leftmost lane to the rightmost on every other step. The full chart contains 184 notes on 167 steps, 17 of which are chords. The chart is fixed, so the song plays the same way every time.
+
+\section{System Architecture}
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\small,
+  blk/.style={draw, thick, rounded corners=2pt, fill=blue!6, align=center, minimum width=2.8cm, minimum height=1cm, inner sep=3pt},
+  ext/.style={draw, thick, fill=gray!12, align=center, minimum width=3.2cm, minimum height=1cm, inner sep=3pt},
+  io/.style={align=right, inner sep=2pt},
+  lbl/.style={font=\sffamily\scriptsize, align=center},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+% inputs
+\node[io] (clk50) at (0,6.4)  {\sig{CLOCK\_50}\\50\,MHz osc.};
+\node[io] (key)   at (0,4.3)  {\sig{KEY[3:0]}\\push buttons};
+\node[io] (sw)    at (0,3.0)  {\sig{SW[4:0]}\\switches};
+\node[io] (clk24) at (0,1.6)  {\sig{CLOCK\_24}\\24\,MHz osc.};
+
+% FPGA modules
+\node[blk] (vgat) at (4.6,6.4) {\textbf{vga\_timing}\\800$\times$525 counters};
+\node[blk] (inp)  at (4.6,4.3) {\textbf{input\_ctrl}\\sync + edge detect};
+\node[blk, minimum height=4cm, minimum width=3cm] (game) at (9.0,4.0)
+  {\textbf{game\_core}\\[2pt]state machine\\hit detection\\score, streak,\\multiplier, meter\\song position\\[2pt]3$\times$ \textbf{chart\_rom}};
+\node[blk] (i2c)  at (9.0,0.4) {\textbf{wm8731\_config}\\I$^2$C master, 50\,kHz};
+\node[blk, minimum height=1.8cm, minimum width=3.4cm] (rend) at (15.0,5.6)
+  {\textbf{renderer}\\3-stage pixel pipeline\\\textbf{chart\_rom}, 12$\times$ \textbf{text\_box}\\+ \textbf{font\_rom}};
+\node[blk, minimum width=3.4cm] (leds) at (15.0,3.6) {display drivers\\7-seg decode, LED bar};
+\node[blk, minimum height=1.6cm, minimum width=3.4cm] (aud) at (15.0,1.6)
+  {\textbf{audio\_engine}\\9-voice DDS synthesizer\\serial audio interface\\(24\,MHz domain)};
+
+% board components
+\node[ext] (vga)   at (21.2,5.6) {4-bit resistor DAC\\per channel, DB-15\\$\rightarrow$ VGA monitor};
+\node[ext] (board) at (21.2,3.6) {\sig{LEDR}, \sig{LEDG},\\\sig{HEX3}--\sig{HEX0}};
+\node[ext, minimum height=1.8cm] (codec) at (21.2,1.0) {WM8731\\audio codec\\$\rightarrow$ line out};
+
+% FPGA boundary
+\node[draw, dashed, thick, rounded corners=4pt, inner sep=8pt,
+      fit=(vgat)(inp)(game)(i2c)(rend)(leds)(aud), label={[font=\sffamily\small\bfseries]above:Cyclone II EP2C20F484C7 FPGA}] (fpga) {};
+
+% connections
+\draw[arr] (clk50) -- (vgat);
+\draw[arr] (key) -- (inp);
+\draw[arr] (sw.east) -- (sw.east -| game.west) node[lbl, pos=0.6, above] {reset, pause, speed, no-fail};
+\draw[arr] (clk24.east) -- (clk24.east -| aud.west);
+\draw[arr] (inp.east) -- (inp.east -| game.west) node[lbl, midway, above] {lane\\presses};
+\draw[arr] (vgat.south) -- (4.6,5.4) -- (5.4,5.4 -| game.west) node[lbl, pos=0.5, above] {frame\_tick};
+\draw[arr] (vgat.east) -- (vgat.east -| rend.west) node[lbl, pos=0.8, above] {hc, vc, hs, vs};
+\coordinate (g1) at ($(game.east)+(0,1.2)$);
+\coordinate (g2) at ($(game.east)+(0,-0.4)$);
+\coordinate (g3) at ($(game.east)+(0,-1.8)$);
+\draw[arr] (g1) -- (g1 -| rend.west) node[lbl, midway, above] {state, song pos.,\\hits, score};
+\draw[arr] (g2) -- (g2 -| leds.west) node[lbl, midway, above] {streak, mult.,\\meter};
+\draw[arr] (g3) -- (g3 -| aud.west) node[lbl, midway, above] {12-bit packet\\+ toggle (CDC)};
+\draw[arr] (rend.east) -- (vga.west) node[lbl, midway, above] {RGB 4:4:4,\\HS, VS};
+\draw[arr] (leds) -- (board);
+\draw[arr] (aud.east) -- (aud.east -| codec.west) node[lbl, midway, above] {MCLK, BCLK,\\LRCK, DACDAT};
+\draw[arr] (i2c.east) -- (i2c.east -| codec.west) node[lbl, pos=0.6, below] {SCLK, SDAT};
+\end{tikzpicture}%
+}
+\caption{Block diagram of FRET RUSH. Everything inside the dashed box is Verilog running on the FPGA. All modules except the audio engine run on the 50\,MHz clock, and the game state reaches the 24\,MHz audio domain through a toggle-synchronized packet.}
+\label{fig:block}
+\end{figure*}
+
+Fig.~\ref{fig:block} shows how the design is divided. The top-level module, \sig{project}, wires six hardware modules together and contains the seven-segment and LED drivers. Table~\ref{tab:modules} summarizes each module.
+
+\begin{table}[!t]
+\caption{Verilog Modules}
+\label{tab:modules}
+\centering
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{5.0cm}@{}}
+\toprule
+Module & Role \\
+\midrule
+\sig{vga\_timing} & Horizontal and vertical counters, sync pulses, once-per-frame tick \\
+\sig{input\_ctrl} & Synchronizes the buttons and makes one-cycle press pulses \\
+\sig{chart\_rom} & Combinational song chart: step number in, lane mask out \\
+\sig{game\_core} & State machine, song position, hit detection and scoring \\
+\sig{renderer} & Computes the color of each pixel as it is scanned \\
+\sig{text\_box} & Draws one line of text at a fixed position and scale \\
+\sig{font\_rom} & 5$\times$7 glyphs for digits, A--Z, space and ``!'' \\
+\sig{audio\_engine} & Synthesizer and serial interface to the codec \\
+\sig{wm8731\_config} & Writes the codec's registers over I$^2$C after power-up \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Clocking}
+The design uses two of the board's oscillators and no PLLs. The 50\,MHz clock runs the game logic, the VGA timing, the renderer and the I$^2$C master. Instead of a separate 25\,MHz clock, a register that toggles every cycle provides a pixel enable, so the whole video path stays in the 50\,MHz domain. The 24\,MHz clock runs the audio engine because it divides evenly into the codec's clocks: 12\,MHz for the master clock and $24\,\text{MHz}/500 = 48$\,kHz for the sample rate.
+
+The game updates once per frame, on a tick generated at the first line of vertical blanking. All state changes therefore happen while nothing is being drawn, and a frame never shows half of one update and half of the next.
+
+\subsection{Crossing Into the Audio Domain}
+The game core sends the audio engine a 12-bit packet every frame. It holds a run flag, a step-trigger flag, the position inside the bar, the chord, a four-bit lead-note mask and a miss flag. The game core writes the packet and toggles a single bit one cycle later. In the 24\,MHz domain the toggle bit goes through a three-flip-flop synchronizer, and the packet is captured when an edge is detected. The packet is held for a whole frame (16.8\,ms), far longer than the synchronizer's latency, so it is always stable when it is sampled. Only the toggle bit has to be synchronized, and the 12-bit packet can never be captured while it is changing.
+
+\section{Hardware Components}
+Table~\ref{tab:components} lists the DE1 board components the game uses~\cite{de1manual}.
+
+\begin{table}[!t]
+\caption{DE1 Board Components Used}
+\label{tab:components}
+\centering
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{4.4cm}@{}}
+\toprule
+Component & Use \\
+\midrule
+Cyclone II EP2C20F484C7 & Holds the entire design \\
+50\,MHz oscillator & Game, video and I$^2$C clock \\
+24\,MHz oscillator & Audio clock \\
+4 push buttons (\sig{KEY}) & The four lanes \\
+Slide switches \sig{SW4}--\sig{SW0} & Reset, speed, no-fail, pause \\
+VGA DAC and DB-15 connector & 12-bit color video output \\
+WM8731 audio codec & 16-bit, 48\,kHz audio to line out \\
+10 red, 8 green LEDs & Rock meter, lanes and status \\
+4 seven-segment displays & Multiplier and streak \\
+On-board USB-Blaster & Programming the FPGA over JTAG \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The VGA connector is driven through a 4-bit resistor network for each of red, green and blue, which gives 4,096 colors. The WM8731~\cite{wm8731} is a stereo codec. The game uses only its DAC and sends the same mono mix to both channels.
+
+\section{Design Details}
+
+\subsection{VGA Timing}
+The timing module produces the standard 640$\times$480 mode~\cite{vesadmt} from two 10-bit counters (Table~\ref{tab:vga}). Both sync pulses are active low. The pixel rate is 25\,MHz instead of the nominal 25.175\,MHz, a 0.7\% difference that monitors accept. It gives a 31.25\,kHz line rate and a 59.52\,Hz frame rate.
+
+\begin{table}[!t]
+\caption{640$\times$480 Video Timing (Pixels / Lines)}
+\label{tab:vga}
+\centering
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+ & Visible & Front porch & Sync & Back porch & Total \\
+\midrule
+Horizontal & 640 & 16 & 96 & 48 & 800 \\
+Vertical   & 480 & 10 & 2  & 33 & 525 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Game Core}
+Fig.~\ref{fig:fsm} shows the game's four states. Starting a game resets the score, streak, multiplier and meter and latches the scroll speed $s \in \{3,4,5,6\}$ pixels per frame from \sig{SW2:SW1}.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize, >={Latex[length=2mm]},
+  st/.style={state, thick, minimum size=1.15cm, fill=blue!6}
+]
+\node[st, initial, initial text={}] (menu) at (0,0) {MENU};
+\node[st] (play)  at (3,0)    {PLAY};
+\node[st] (pause) at (6,0)    {PAUSE};
+\node[st] (over)  at (3,-2.4) {OVER};
+\draw[->, thick] (menu) -- node[above] {any KEY} (play);
+\draw[->, thick] (play) to[bend left=30] node[above] {SW4 up} (pause);
+\draw[->, thick] (pause) to[bend left=30] node[below] {SW4 down} (play);
+\draw[->, thick] (play) -- node[right, align=left] {song ends or\\meter empty} (over);
+\draw[->, thick] (over) -- node[below left, align=right] {any KEY\\after 1\,s} (menu);
+\end{tikzpicture}
+\caption{Game state machine. \sig{SW0} returns to MENU from any state, and no-fail mode (\sig{SW3}) stops an empty meter from ending the song.}
+\label{fig:fsm}
+\end{figure}
+
+\subsubsection{Song position}
+During play a 16-bit counter, the song position $p$, advances by $s$ pixels every frame. Each step of the chart occupies 64 pixels, so step $n$ reaches the target line when $p = 64n$. At the default speed of 4, one step lasts 16 frames, which works out to 111.6 beats per minute and a song of 69.9\,s. Because the music is triggered from the same counter, the speed switches change the tempo as well as the scroll rate, from 83.7\,BPM at speed 3 to 167.4\,BPM at speed 6.
+
+\subsubsection{Hit detection}
+The step nearest the target line and its distance $d$ from the line come straight from the low six bits of $p$, with no division. The hit window is $5s$ pixels and the PERFECT window $2s$ pixels. Since the notes move $s$ pixels per frame, these always equal $\pm$5 and $\pm$2 frames ($\pm$84\,ms and $\pm$33.6\,ms) whatever the scroll speed.
+
+Button presses are collected in a four-bit pending register and judged one lane per clock cycle, lowest lane first, so all notes of a chord are judged within four cycles of being pressed. A press counts as a hit if the nearest step is inside the window, has a note in that lane and that note has not already been hit. Hits are recorded in a 32-bit ring of eight steps by four lanes. A second pointer tracks the oldest step whose window is still open. When the window passes, any of that step's notes that were not hit count as misses, and the ring slot four steps ahead is cleared for reuse.
+
+\subsubsection{Scoring}
+Table~\ref{tab:scoring} lists the scoring rules. The score is kept as six BCD digits counting tens of points, and the renderer adds the final zero. Instead of converting from binary, the game core places the points of each hit in a ``tens pending'' counter and adds one ten per clock cycle with a BCD incrementer. A PERFECT at $\times$4 (400 points) therefore takes 40 cycles, less than a microsecond. The streak uses the same BCD incrementer, so neither the screen nor the seven-segment displays need a binary-to-BCD converter.
+
+\begin{table}[!t]
+\caption{Scoring Rules}
+\label{tab:scoring}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Event & Points & Rock meter (0--63) \\
+\midrule
+PERFECT ($\pm$2 frames) & $100 \times$ mult. & $+1$ \\
+GOOD ($\pm$5 frames) & $50 \times$ mult. & $+1$ \\
+Note not hit & 0, streak reset & $-3$ \\
+Press with no note & 0, streak reset & $-2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The meter starts at 40. The renderer draws it green above 40, yellow from 16 to 39 and red below 16.
+
+\subsection{Renderer}
+The renderer does not use a frame buffer. A full-color frame would need $640 \times 480 \times 12 = 3.69$\,Mbit, about 15 times the 239,616 bits of memory on the FPGA~\cite{cyclone2}, and even a one-bit frame would not fit. The renderer instead works out each pixel's color from the game state at the moment the beam reaches it. Three pipeline stages each advance on the pixel enable:
+
+\begin{enumerate}
+\item \emph{Geometry.} From the pixel's coordinates $(x, y)$ it finds the lane under the pixel, the horizontal position inside the lane and the song position at that row,
+\begin{equation}
+\text{pos}(y) = p + 428 - y,
+\end{equation}
+where 420 is the row of the target line and the extra 8 pixels center the 16-pixel-tall gem on it. The upper bits of pos give the chart step under the pixel, and the lower six bits give the position inside that step.
+\item \emph{Lookups.} A fourth copy of \sig{chart\_rom} gives the lane mask for that step, the hit ring says whether the note has already been hit and the twelve \sig{text\_box} instances look up their glyphs. This stage also produces flags for every screen element: gem, gem edge, beat line, rails, target line, frets, hit flame and the meter frame and fill.
+\item \emph{Color.} A priority multiplexer picks a 12-bit color from these flags. Text comes first, then flames, gems, frets and so on down to the background, and the result is registered on the output pins.
+\end{enumerate}
+
+The sync signals pass through the same three stages, so they stay aligned with the color data. Because the outputs are registered, the DAC never sees glitches from the combinational logic. Gems that were missed are drawn in gray, and gems that were hit disappear while a flame rises from the fret.
+
+Each \sig{text\_box} compares the pixel position against its rectangle, picks the character from a string held as Verilog ASCII constants and reads one row of a 5$\times$7 glyph, with the glyph scaled by a power of two. The score and streak strings are built directly from their BCD digits by putting \texttt{0x3} in front of each digit, which turns it into the ASCII code for that numeral.
+
+\subsection{Audio Engine}
+The synthesizer uses direct digital synthesis~\cite{tierney}. Each voice has a 24-bit phase accumulator that advances by an increment $\Delta$ once per sample, giving
+\begin{equation}
+f = \frac{\Delta \, f_s}{2^{24}}, \qquad f_s = 48\,\text{kHz}.
+\end{equation}
+For example, $\Delta = 182{,}890$ produces C5 (523.25\,Hz). Nine voices are mixed:
+\begin{itemize}
+\item four sawtooth lead voices, one per lane, each playing a tone of the current chord;
+\item a triangle bass on the chord's root;
+\item a triangle kick on beats 1 and 3 whose pitch falls from 160\,Hz to 55\,Hz as it decays;
+\item a snare on beats 2 and 4 and a hi-hat on every step, both made from a 16-bit LFSR noise source;
+\item an 82\,Hz square ``buzz'' that plays on a miss.
+\end{itemize}
+
+Every voice has an exponential decay envelope. Every 128 samples each amplitude loses $1/2^k$ of its value, giving time constants of about 171\,ms for the lead and bass, 43\,ms for the kick and snare and 21\,ms for the hi-hat. Each voice is an 8-bit signed sample multiplied by an 8-bit amplitude, and these nine products map onto nine of the FPGA's embedded 9-bit multipliers. The products are scaled, summed and clipped to 16 bits.
+
+The lead voices only sound on steps that have notes, and they are triggered when the step reaches the target line, not when the player presses a button. The music therefore stays in time no matter how early or late the player is. After a miss the lead mask is limited to notes the player has already hit, which mutes the lead until the next successful hit.
+
+The serial interface runs the codec in its USB mode at 250 times the sample rate. Each bit clock period is ten 24\,MHz cycles (2.4\,MHz), and each 48\,kHz frame holds 25 bit clocks per channel. Samples are sent as 16-bit left-justified words, MSB first.
+
+\subsection{Codec Configuration}
+The WM8731 has to be set up before it makes any sound. After an 84\,ms power-up delay, \sig{wm8731\_config} writes the nine registers in Table~\ref{tab:codec} over I$^2$C~\cite{i2cspec} to device address \texttt{0x34}. SCL runs at 50\,kHz, with the clock divided into quarter periods so that SDA only changes while SCL is low. The master is write-only: it releases SDA during acknowledge bits but does not check them. When the last write is done it lights \sig{LEDG6}.
+
+\begin{table}[!t]
+\caption{WM8731 Register Writes}
+\label{tab:codec}
+\centering
+\begin{tabular}{@{}ll>{\raggedright\arraybackslash}p{4.3cm}@{}}
+\toprule
+Reg. & Word & Setting \\
+\midrule
+R15 & \texttt{1E00} & Reset \\
+R0  & \texttt{0180} & Line input muted \\
+R2  & \texttt{0579} & Headphone output 0\,dB \\
+R4  & \texttt{0812} & DAC to output, microphone muted \\
+R5  & \texttt{0A00} & DAC soft mute off \\
+R6  & \texttt{0C07} & Power down line in, mic and ADC \\
+R7  & \texttt{0E01} & Slave, 16-bit, left-justified \\
+R8  & \texttt{1001} & USB mode, 12\,MHz MCLK, 48\,kHz \\
+R9  & \texttt{1201} & Activate the interface \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{How the Project Was Built}
+
+\subsection{Tools and Flow}
+The whole design is a single Verilog-2001 file~\cite{verilog2001}. It was compiled with Quartus II 9.0 Web Edition, simulated with ModelSim-Altera and programmed into the FPGA through the board's USB-Blaster. The pin assignments come from a Tcl script, \texttt{pins.tcl}, that applies the DE1's standard pin names to the project. The game builds on earlier activities in the same course, which covered seven-segment output, push-button input, timed counters and a two-player LED ping-pong game.
+
+The design went through these steps:
+\begin{enumerate}
+\item Define the gameplay, the screen layout and the controls.
+\item Split the system into the modules of Fig.~\ref{fig:block}, keeping each clock domain and interface separate.
+\item Write and simulate the modules, checking the video output with the testbench described below.
+\item Compile in Quartus and check the fitter and timing reports.
+\item Apply the pin assignments, program the board and test it on the hardware.
+\end{enumerate}
+
+\subsection{A Virtual VGA Monitor}
+To test the video without a monitor, a testbench was written that behaves like one. It runs the full design and watches only the \sig{VGA\_HS}, \sig{VGA\_VS} and color pins. It starts a new line on each falling edge of horizontal sync and a new frame on each falling edge of vertical sync, skips the porches and writes the 640$\times$480 visible pixels of each frame to an image file. Since it finds the image from the sync pulses, as a monitor does, a wrong porch or polarity appears as a shifted or broken picture. The testbench also counts pixels per line and lines per frame and reports anything that is not 800 and 525. Fig.~\ref{fig:screens} shows frames captured this way.
+
+Each frame takes about 35\,s to simulate, so a full song would take tens of hours. To capture the gameplay frames, a second testbench starts a game at speed 6, moves the song position forward to bar 28 and lets an autoplayer press the right buttons when each note is inside the PERFECT window. It skips one note on purpose so that a miss can be shown too.
+
+\begin{figure*}[!t]
+\centering
+\subfloat[Menu screen.]{\includegraphics[width=0.32\textwidth]{figures/menu.png}\label{fig:menu}}
+\hfil
+\subfloat[A PERFECT hit, with the flame above the fret.]{\includegraphics[width=0.32\textwidth]{figures/play_hit.png}\label{fig:hit}}
+\hfil
+\subfloat[A miss, with the missed gem in gray.]{\includegraphics[width=0.32\textwidth]{figures/play_miss.png}\label{fig:miss}}
+\caption{Frames captured from the VGA pins in simulation by the virtual-monitor testbench. Frames (b) and (c) come from the autoplayer run, which starts at bar 28 at speed 6.}
+\label{fig:screens}
+\end{figure*}
+
+\subsection{A Bug Found on the Board}
+The first build loaded onto the board showed nothing on the monitor. The fitter report explained why: ``No exact pin location assignment(s) for 21 pins of 83 total pins.'' \texttt{pins.tcl} had no entries for the VGA, audio and I$^2$C pins, so Quartus had placed those outputs on arbitrary free pins. Simulation had already shown correct sync and color output, so the logic was not the problem. The signals were going to pins that are not connected to the VGA connector. Adding the 21 missing assignments to \texttt{pins.tcl} fixed the problem. A compile can finish successfully with outputs on the wrong pins, so this warning should be treated as an error in any design that drives board peripherals.
+
+\section{Results}
+
+\subsection{Resource Use and Timing}
+Table~\ref{tab:resources} lists the fitter and timing results. The design uses about a quarter of the logic and no on-chip memory, because the chart and the font are written as \texttt{case} statements and become logic instead of memory. The nine embedded multipliers are the nine voice amplitude multiplications in the audio mixer. Both clock domains have plenty of timing margin.
+
+\begin{table}[!t]
+\caption{Fitter and Timing Results (Quartus II 9.0)}
+\label{tab:resources}
+\centering
+\begin{tabular}{@{}lr@{}}
+\toprule
+Resource & Used / available \\
+\midrule
+Logic elements & 4,537 / 18,752 (24\%) \\
+Registers & 909 / 18,752 (5\%) \\
+Memory bits & 0 / 239,616 (0\%) \\
+Embedded 9-bit multipliers & 9 / 52 (17\%) \\
+PLLs & 0 / 4 \\
+Pins & 83 / 315 (26\%) \\
+\midrule
+$f_{\max}$, 50\,MHz domain & 78.52\,MHz \\
+$f_{\max}$, 24\,MHz domain & 60.61\,MHz \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Simulation}
+In every frame checked by the virtual monitor, each line had 800 pixels and each frame 525 lines, and no sync errors were reported. The menu, the play screen, the hit and miss feedback, the score, streak and meter all rendered as intended (Fig.~\ref{fig:screens}), and the state machine moved from the menu to play when a button was pressed.
+
+\section{Limitations and Future Work}
+The game holds a single fixed song, and changing it means editing the chart constants and recompiling. A chart stored in on-chip memory and loaded from the board's flash would allow several songs. The scroll speed also sets the tempo, so a faster scroll cannot be chosen without faster music. Separating the two would need a song clock of its own and a scroll distance computed from it. The I$^2$C master ignores acknowledge bits, so a codec that does not respond goes unnoticed except for the silence. The audio engine was not checked in simulation and can only be tested by listening on the hardware.
+
+\section{Conclusion}
+FRET RUSH shows that a complete rhythm game, with real-time graphics, synthesized music, timing-accurate hit detection and scoring, fits in about a quarter of a Cyclone II FPGA without a processor or a frame buffer. Drawing each pixel as it is scanned, updating the game during vertical blanking and passing one toggle bit between clock domains kept the design small and its timing predictable. The virtual VGA monitor testbench made it possible to check the video output without hardware and to produce the screenshots in this paper.
+
+\begin{thebibliography}{9}
+\bibitem{de1manual} Altera Corporation, \emph{DE1 Development and Education Board User Manual}, Altera Corp. and Terasic Technologies.
+\bibitem{cyclone2} Altera Corporation, \emph{Cyclone II Device Handbook}, Altera Corp.
+\bibitem{wm8731} Wolfson Microelectronics, \emph{WM8731/WM8731L Portable Internet Audio CODEC with Headphone Driver and Programmable Sample Rates}, datasheet.
+\bibitem{vesadmt} Video Electronics Standards Association, \emph{VESA and Industry Standards and Guidelines for Computer Display Monitor Timing (DMT)}.
+\bibitem{i2cspec} NXP Semiconductors, \emph{UM10204: I$^2$C-bus Specification and User Manual}.
+\bibitem{tierney} J. Tierney, C. M. Rader, and B. Gold, ``A digital frequency synthesizer,'' \emph{IEEE Trans. Audio Electroacoust.}, vol. 19, no. 1, pp. 48--57, Mar. 1971.
+\bibitem{verilog2001} \emph{IEEE Standard Verilog Hardware Description Language}, IEEE Std 1364-2001, 2001.
+\end{thebibliography}
+
+\end{document}
