@@ -85,10 +85,10 @@ module tb_paper_frames;
     reg [3:0] lanes;
     always @(posedge CLOCK_50) begin
         if (frame >= 3 && dut.frame_tick === 1'b0 && dut.state == 2'd1 &&
-            dut.game.in_win && dut.game.adelta <= dut.game.perf &&
-            dut.game.m_near != 0 && dut.game.near != last_step) begin
-            last_step = dut.game.near;
-            lanes     = dut.game.m_near;
+            dut.game.in_window && dut.game.near_dist <= dut.game.perfect_px &&
+            dut.game.near_notes != 0 && dut.game.near_step != last_step) begin
+            last_step = dut.game.near_step;
+            lanes     = dut.game.near_notes;
             notes     = notes + 1;
             if (notes == 3)
                 $display("frame %0d: skipping step %0d (lanes %b) to show a miss", frame, last_step, lanes);
