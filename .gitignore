@@ -18,6 +18,9 @@ transcript
 frame_*.ppm
 pf_*.ppm
 
+# Gameplay video build
+video_build/
+
 # LaTeX build files
 *.aux
 *.log
