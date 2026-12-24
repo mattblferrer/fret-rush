@@ -80,3 +80,5 @@ To remake the gameplay video, run `python paper/scripts/make_video.py`. It needs
 ## Credits
 
 Made by Vincent Evangelista and Matt Ferrer for ENGG 181.31 (ASIC Design) at Ateneo de Manila University.
+
+Vincent came up with the idea and did the general planning and testing. Matt did most of the implementation, with some help from Vincent.
